@@ -210,6 +210,355 @@ const PTY_SESSION_TIMEOUT = 30 * 60 * 1000;
 const SHELL_URL_PARSE_BUFFER_LIMIT = 32768;
 import { stripAnsiSequences, normalizeDetectedUrl, extractUrlsFromText, shouldAutoOpenUrlFromOutput } from './utils/url-detection.js';
 
+function buildPtyPath() {
+    const home = os.homedir();
+    const existing = process.env.PATH || '';
+    return [
+        path.join(home, '.local', 'bin'),
+        path.join(home, 'bin'),
+        '/opt/homebrew/bin',
+        '/opt/homebrew/sbin',
+        '/usr/local/bin',
+        '/usr/bin',
+        '/bin',
+        '/usr/sbin',
+        '/sbin',
+        ...existing.split(path.delimiter).filter(Boolean),
+    ].filter((value, index, all) => all.indexOf(value) === index).join(path.delimiter);
+}
+
+function buildPtyEnv() {
+    const env = { ...process.env };
+    // The web PTY is not inside tmux even if this server was launched from one.
+    // Let CLI TUIs handle keys/focus as a normal xterm.
+    delete env.TMUX;
+    delete env.TMUX_PANE;
+    delete env.TMUX_PLUGIN_MANAGER_PATH;
+    env.PATH = buildPtyPath();
+    env.TERM = 'xterm-256color';
+    env.COLORTERM = 'truecolor';
+    env.FORCE_COLOR = '3';
+    return env;
+}
+
+function runProcess(command, args, options = {}) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(command, args, {
+            ...options,
+            env: options.env || buildPtyEnv(),
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout?.on('data', (chunk) => {
+            stdout += chunk.toString();
+        });
+        child.stderr?.on('data', (chunk) => {
+            stderr += chunk.toString();
+        });
+        child.on('error', reject);
+        child.on('close', (code) => {
+            if (code === 0) {
+                resolve({ stdout, stderr, code });
+                return;
+            }
+            const error = new Error(stderr || `${command} exited with code ${code}`);
+            error.stdout = stdout;
+            error.stderr = stderr;
+            error.code = code;
+            reject(error);
+        });
+    });
+}
+
+function g2TmuxSessionName(projectPath, provider = 'claude') {
+    const resolved = path.resolve(String(projectPath || os.homedir()));
+    const suffix = Buffer.from(resolved).toString('hex').slice(-12);
+    return `g2-${provider}-${suffix}`;
+}
+
+function g2ProviderCommand(provider) {
+    if (provider === 'codex') return 'codex';
+    if (provider === 'cursor') return 'cursor-agent';
+    if (provider === 'gemini') return 'gemini';
+    return 'claude';
+}
+
+async function tmuxHasSession(sessionName) {
+    try {
+        await runProcess('tmux', ['has-session', '-t', sessionName]);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function ensureG2TmuxSession({ projectPath, provider = 'claude', forceNew = false }) {
+    const cwd = path.resolve(String(projectPath || os.homedir()));
+    const sessionName = g2TmuxSessionName(cwd, provider);
+    const command = g2ProviderCommand(provider);
+
+    if (forceNew && await tmuxHasSession(sessionName)) {
+        await runProcess('tmux', ['kill-session', '-t', sessionName]).catch(() => null);
+    }
+
+    if (!await tmuxHasSession(sessionName)) {
+        await runProcess('tmux', [
+            'new-session',
+            '-d',
+            '-s', sessionName,
+            '-c', cwd,
+            command,
+        ]);
+    }
+
+    return { sessionName, cwd, command };
+}
+
+// ── g2-tmux pane enumeration ────────────────────────────────────────────────
+// A g2 tmux session may host multiple panes/windows, each a distinct `claude`
+// in its own cwd. We address panes individually so the glasses can attach to a
+// specific live claude without branching. pane_current_command is unreliable
+// (reports a version string), so liveness is detected from the pane's process
+// tree instead.
+const G2_TARGET_RE = /^(%\d+|g2-[\w.-]+:\d+\.\d+)$/;
+
+// NOTE: do NOT use a control char (e.g. \t) as the field delimiter — when the
+// server runs without a UTF-8 locale (e.g. under launchd), tmux sanitizes
+// control chars in format output to '_', corrupting the split. Use a printable
+// delimiter that avoids tmux's special '#', and put pane_current_path last so a
+// stray delimiter inside a path can't shift the earlier fields.
+const G2_FS = '|@|';
+async function g2ListPanes() {
+    let stdout;
+    try {
+        ({ stdout } = await runProcess('tmux', [
+            'list-panes', '-a', '-F',
+            `#{session_name}${G2_FS}#{window_index}${G2_FS}#{pane_index}${G2_FS}#{pane_id}${G2_FS}#{pane_pid}${G2_FS}#{session_attached}${G2_FS}#{session_created}${G2_FS}#{pane_current_path}`,
+        ]));
+    } catch {
+        return []; // tmux server not running → nothing to list
+    }
+    const panes = [];
+    for (const line of stdout.split('\n')) {
+        if (!line.trim()) continue;
+        const parts = line.split(G2_FS);
+        const [sessionName, windowIndex, paneIndex, paneId, panePid, attached, created] = parts;
+        const cwd = parts.slice(7).join(G2_FS); // path is last; tolerate delimiter inside it
+        if (!sessionName || !sessionName.startsWith('g2-')) continue;
+        panes.push({
+            sessionName,
+            windowIndex: Number(windowIndex),
+            paneIndex: Number(paneIndex),
+            paneId,
+            panePid: Number(panePid),
+            cwd,
+            attached: Number(attached) > 0,
+            created: Number(created) * 1000, // tmux gives epoch seconds
+        });
+    }
+    return panes;
+}
+
+// Given a set of pane top-process pids, return the subset whose process tree
+// contains a `claude` executable. One `ps` snapshot, walked in-process.
+async function g2ClaudePidSet(panePids) {
+    if (!panePids.length) return new Set();
+    let stdout;
+    try {
+        ({ stdout } = await runProcess('ps', ['-axo', 'pid=,ppid=,command=']));
+    } catch {
+        return new Set();
+    }
+    const cmd = new Map();      // pid -> command
+    const children = new Map(); // ppid -> [pid]
+    for (const line of stdout.split('\n')) {
+        const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
+        if (!m) continue;
+        const pid = Number(m[1]);
+        const ppid = Number(m[2]);
+        cmd.set(pid, m[3]);
+        if (!children.has(ppid)) children.set(ppid, []);
+        children.get(ppid).push(pid);
+    }
+    // Matches "claude", "/opt/homebrew/bin/claude", "node .../claude --flag".
+    const isClaude = (command) => !!command && /(^|\/)claude(\s|$)/.test(command);
+    const running = new Set();
+    for (const root of panePids) {
+        const stack = [root];
+        const seen = new Set();
+        while (stack.length) {
+            const pid = stack.pop();
+            if (seen.has(pid)) continue;
+            seen.add(pid);
+            if (isClaude(cmd.get(pid))) { running.add(root); break; }
+            for (const c of (children.get(pid) || [])) stack.push(c);
+        }
+    }
+    return running;
+}
+
+// Validate a client-supplied target and resolve it to a real, live g2-* pane.
+// Never trust the raw string: gate by regex (blocks tmux flag-injection via a
+// leading '-') then confirm membership by re-enumerating.
+async function resolveG2Pane(target) {
+    if (!target || !G2_TARGET_RE.test(target)) return null;
+    const panes = await g2ListPanes();
+    if (target.startsWith('%')) return panes.find(p => p.paneId === target) || null;
+    const [sess, rest] = target.split(':');
+    const [winStr, paneStr] = (rest || '').split('.');
+    return panes.find(p =>
+        p.sessionName === sess &&
+        String(p.windowIndex) === winStr &&
+        String(p.paneIndex) === paneStr) || null;
+}
+
+// Reap g2-* sessions whose lifecycle has ended: no pane runs a live claude.
+// Spares freshly-created sessions (claude still spawning) and ones a human is
+// attached to over mosh.
+let g2ReaperTimer = null;
+function startG2Reaper() {
+    if (g2ReaperTimer) return;
+    g2ReaperTimer = setInterval(async () => {
+        try {
+            const panes = await g2ListPanes();
+            if (!panes.length) return;
+            const runningSet = await g2ClaudePidSet(panes.map(p => p.panePid));
+            const bySession = new Map();
+            for (const p of panes) {
+                let g = bySession.get(p.sessionName);
+                if (!g) { g = { anyClaude: false, attached: false, created: p.created }; bySession.set(p.sessionName, g); }
+                if (runningSet.has(p.panePid)) g.anyClaude = true;
+                if (p.attached) g.attached = true;
+                g.created = Math.min(g.created, p.created);
+            }
+            const now = Date.now();
+            for (const [name, g] of bySession) {
+                if (g.anyClaude || g.attached) continue;
+                if (now - g.created < 60_000) continue; // startup grace
+                await runProcess('tmux', ['kill-session', '-t', name]).catch(() => {});
+                console.log(`[g2-tmux] reaped idle session ${name} (no live claude)`);
+            }
+        } catch { /* transient; try again next tick */ }
+    }, 5 * 60 * 1000);
+    g2ReaperTimer.unref?.();
+}
+startG2Reaper();
+
+function claudeProjectDirFor(projectPath) {
+    const resolved = path.resolve(String(projectPath || process.cwd()));
+    const encoded = resolved.replace(/[/.]/g, '-');
+    return path.join(os.homedir(), '.claude', 'projects', encoded);
+}
+
+function extractTranscriptUserText(entry) {
+    const content = entry?.message?.content;
+    let text = '';
+    if (typeof content === 'string') {
+        text = content;
+    } else if (Array.isArray(content)) {
+        if (content.some((block) => block?.type === 'tool_result')) {
+            return null;
+        }
+        text = content
+            .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+            .map((block) => block.text)
+            .join(' ');
+    }
+
+    text = text.trim();
+    if (!text) return null;
+
+    const hiddenMarkers = [
+        '<ide_opened_file>',
+        '<ide_selection>',
+        '<command-name>',
+        '<command-message>',
+        '<local-command-stdout>',
+        '<local-command-caveat>',
+        '<task-notification>',
+        'Request interrupted by user',
+        'Continue from where you left off',
+        '[Request interrupted',
+    ];
+    return hiddenMarkers.some((marker) => text.includes(marker)) ? null : text;
+}
+
+function summarizeTranscriptTool(name, input) {
+    const inp = input && typeof input === 'object' ? input : {};
+    if (name === 'Bash') {
+        const command = String(inp.command || '').replace(/\s+/g, ' ').trim();
+        return command ? `$ ${command}` : null;
+    }
+    if (['Edit', 'Write', 'NotebookEdit', 'Read'].includes(name)) {
+        const filePath = inp.file_path || inp.notebook_path || '';
+        const verb = { Edit: 'edit', Write: 'write', NotebookEdit: 'edit-nb', Read: 'read' }[name];
+        return filePath ? `${verb} ${filePath}` : null;
+    }
+    if (name === 'Glob' || name === 'Grep') {
+        return `${name.toLowerCase()} ${inp.pattern || ''}`.trim();
+    }
+    return name || null;
+}
+
+function transcriptClock(entry) {
+    const stamp = entry?.timestamp;
+    if (!stamp) return '--:--:--';
+    const date = new Date(stamp);
+    if (Number.isNaN(date.getTime())) return '--:--:--';
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function renderTranscriptEntry(entry) {
+    const type = entry?.type;
+    const clock = transcriptClock(entry);
+    const rendered = [];
+
+    if (type === 'user') {
+        const text = extractTranscriptUserText(entry);
+        if (text) {
+            rendered.push({ role: 'user', text, clock });
+        }
+        return rendered;
+    }
+
+    if (type !== 'assistant') {
+        return rendered;
+    }
+
+    const content = entry?.message?.content;
+    if (!Array.isArray(content)) {
+        return rendered;
+    }
+
+    for (const block of content) {
+        if (!block || typeof block !== 'object') continue;
+        if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+            rendered.push({ role: 'assistant', text: block.text.trim(), clock });
+        } else if (block.type === 'tool_use') {
+            const summary = summarizeTranscriptTool(block.name, block.input);
+            if (summary) {
+                rendered.push({ role: 'tool', text: summary, clock });
+            }
+        }
+    }
+
+    return rendered;
+}
+
+async function findLatestClaudeTranscript(projectDir) {
+    const entries = await fsPromises.readdir(projectDir, { withFileTypes: true });
+    const files = [];
+    for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+        const filePath = path.join(projectDir, entry.name);
+        const stat = await fsPromises.stat(filePath).catch(() => null);
+        if (stat) files.push({ filePath, stat });
+    }
+    files.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+    return files[0]?.filePath || null;
+}
+
 // Single WebSocket server that handles both paths
 const wss = new WebSocketServer({
     server,
@@ -1552,11 +1901,12 @@ function handleShellConnection(ws) {
 
             if (data.type === 'init') {
                 const projectPath = data.projectPath || process.cwd();
-                const sessionId = data.sessionId;
-                const hasSession = data.hasSession;
-                const provider = data.provider || 'claude';
-                const initialCommand = data.initialCommand;
-                const isPlainShell = data.isPlainShell || (!!initialCommand && !hasSession) || provider === 'plain-shell';
+	                const sessionId = data.sessionId;
+	                const hasSession = data.hasSession;
+	                const provider = data.provider || 'claude';
+	                const initialCommand = data.initialCommand;
+	                const forceNew = Boolean(data.forceNew);
+	                const isPlainShell = data.isPlainShell || (!!initialCommand && !hasSession) || provider === 'plain-shell';
                 urlDetectionBuffer = '';
                 announcedAuthUrls.clear();
 
@@ -1573,18 +1923,18 @@ function handleShellConnection(ws) {
                     : '';
                 ptySessionKey = `${projectPath}_${sessionId || 'default'}${commandSuffix}`;
 
-                // Kill any existing login session before starting fresh
-                if (isLoginCommand) {
-                    const oldSession = ptySessionsMap.get(ptySessionKey);
-                    if (oldSession) {
-                        console.log('🧹 Cleaning up existing login session:', ptySessionKey);
-                        if (oldSession.timeoutId) clearTimeout(oldSession.timeoutId);
-                        if (oldSession.pty && oldSession.pty.kill) oldSession.pty.kill();
-                        ptySessionsMap.delete(ptySessionKey);
-                    }
-                }
+	                // Kill any existing login or force-new session before starting fresh
+	                if (isLoginCommand || forceNew) {
+	                    const oldSession = ptySessionsMap.get(ptySessionKey);
+	                    if (oldSession) {
+	                        console.log('🧹 Cleaning up existing PTY session:', ptySessionKey);
+	                        if (oldSession.timeoutId) clearTimeout(oldSession.timeoutId);
+	                        if (oldSession.pty && oldSession.pty.kill) oldSession.pty.kill();
+	                        ptySessionsMap.delete(ptySessionKey);
+	                    }
+	                }
 
-                const existingSession = isLoginCommand ? null : ptySessionsMap.get(ptySessionKey);
+	                const existingSession = (isLoginCommand || forceNew) ? null : ptySessionsMap.get(ptySessionKey);
                 if (existingSession) {
                     console.log('♻️  Reconnecting to existing PTY session:', ptySessionKey);
                     shellProcess = existingSession.pty;
@@ -1733,18 +2083,14 @@ function handleShellConnection(ws) {
                         cols: termCols,
                         rows: termRows,
                         cwd: resolvedProjectPath,
-                        env: {
-                            ...process.env,
-                            TERM: 'xterm-256color',
-                            COLORTERM: 'truecolor',
-                            FORCE_COLOR: '3'
-                        }
-                    });
-
-                    console.log('🟢 Shell process started with PTY, PID:', shellProcess.pid);
-
-                    ptySessionsMap.set(ptySessionKey, {
-                        pty: shellProcess,
+	                        env: buildPtyEnv()
+	                    });
+	
+	                    console.log('🟢 Shell process started with PTY, PID:', shellProcess.pid);
+	                    const activePty = shellProcess;
+	
+	                    ptySessionsMap.set(ptySessionKey, {
+	                        pty: shellProcess,
                         ws: ws,
                         buffer: [],
                         timeoutId: null,
@@ -1753,9 +2099,10 @@ function handleShellConnection(ws) {
                     });
 
                     // Handle data output
-                    shellProcess.onData((data) => {
-                        const session = ptySessionsMap.get(ptySessionKey);
-                        if (!session) return;
+	                    shellProcess.onData((data) => {
+	                        const session = ptySessionsMap.get(ptySessionKey);
+	                        if (!session) return;
+	                        if (session.pty !== activePty) return;
 
                         if (session.buffer.length < 5000) {
                             session.buffer.push(data);
@@ -1817,19 +2164,23 @@ function handleShellConnection(ws) {
                         }
                     });
 
-                    // Handle process exit
-                    shellProcess.onExit((exitCode) => {
-                        console.log('🔚 Shell process exited with code:', exitCode.exitCode, 'signal:', exitCode.signal);
-                        const session = ptySessionsMap.get(ptySessionKey);
-                        if (session && session.ws && session.ws.readyState === WebSocket.OPEN) {
-                            session.ws.send(JSON.stringify({
-                                type: 'output',
-                                data: `\r\n\x1b[33mProcess exited with code ${exitCode.exitCode}${exitCode.signal ? ` (${exitCode.signal})` : ''}\x1b[0m\r\n`
-                            }));
-                        }
-                        if (session && session.timeoutId) {
-                            clearTimeout(session.timeoutId);
-                        }
+	                    // Handle process exit
+	                    shellProcess.onExit((exitCode) => {
+	                        const session = ptySessionsMap.get(ptySessionKey);
+	                        if (!session || session.pty !== activePty) {
+	                            console.log('🔚 Stale shell process exited with code:', exitCode.exitCode, 'signal:', exitCode.signal);
+	                            return;
+	                        }
+	                        console.log('🔚 Shell process exited with code:', exitCode.exitCode, 'signal:', exitCode.signal);
+	                        if (session.ws && session.ws.readyState === WebSocket.OPEN) {
+	                            session.ws.send(JSON.stringify({
+	                                type: 'output',
+	                                data: `\r\n\x1b[33mProcess exited with code ${exitCode.exitCode}${exitCode.signal ? ` (${exitCode.signal})` : ''}\x1b[0m\r\n`
+	                            }));
+	                        }
+	                        if (session.timeoutId) {
+	                            clearTimeout(session.timeoutId);
+	                        }
                         ptySessionsMap.delete(ptySessionKey);
                         shellProcess = null;
                     });
@@ -1842,17 +2193,23 @@ function handleShellConnection(ws) {
                     }));
                 }
 
-            } else if (data.type === 'input') {
-                // Send input to shell process
-                if (shellProcess && shellProcess.write) {
-                    try {
-                        shellProcess.write(data.data);
-                    } catch (error) {
-                        console.error('Error writing to shell:', error);
-                    }
-                } else {
-                    console.warn('No active shell process to send input to');
-                }
+	            } else if (data.type === 'input') {
+	                // Send input to shell process
+	                if (shellProcess && shellProcess.write) {
+	                    try {
+	                        shellProcess.write(data.data);
+	                    } catch (error) {
+	                        console.error('Error writing to shell:', error);
+	                    }
+	                } else {
+	                    console.warn('No active shell process to send input to');
+	                    if (ws.readyState === WebSocket.OPEN) {
+	                        ws.send(JSON.stringify({
+	                            type: 'output',
+	                            data: '\r\n\x1b[31m[No active shell process]\x1b[0m\r\n'
+	                        }));
+	                    }
+	                }
             } else if (data.type === 'resize') {
                 // Handle terminal resize
                 if (shellProcess && shellProcess.resize) {
@@ -2165,6 +2522,250 @@ app.get('/api/projects/:projectName/sessions/:sessionId/token-usage', authentica
     } catch (error) {
         console.error('Error reading session token usage:', error);
         res.status(500).json({ error: 'Failed to read session token usage' });
+    }
+});
+
+app.get('/api/g2-watch/transcript', authenticateToken, async (req, res) => {
+    try {
+        const projectPath = String(req.query.projectPath || '');
+        const sessionId = String(req.query.sessionId || '').trim();
+        const sinceOffset = Number.parseInt(String(req.query.offset || '0'), 10);
+        const offset = Number.isFinite(sinceOffset) && sinceOffset > 0 ? sinceOffset : 0;
+
+        if (!projectPath) {
+            return res.status(400).json({ error: 'projectPath is required' });
+        }
+
+        const projectDir = claudeProjectDirFor(projectPath);
+        const resolvedProjectDir = path.resolve(projectDir);
+        const claudeProjectsRoot = path.resolve(os.homedir(), '.claude', 'projects');
+        const relativeProjectDir = path.relative(claudeProjectsRoot, resolvedProjectDir);
+        if (relativeProjectDir.startsWith('..') || path.isAbsolute(relativeProjectDir)) {
+            return res.status(400).json({ error: 'Invalid projectPath' });
+        }
+
+        let transcriptPath = null;
+        if (sessionId) {
+            if (!/^[a-zA-Z0-9_.:-]+$/.test(sessionId)) {
+                return res.status(400).json({ error: 'Invalid sessionId' });
+            }
+            transcriptPath = path.join(resolvedProjectDir, `${sessionId}.jsonl`);
+        } else {
+            transcriptPath = await findLatestClaudeTranscript(resolvedProjectDir);
+        }
+
+        if (!transcriptPath) {
+            return res.json({ file: null, offset: 0, entries: [] });
+        }
+
+        const resolvedTranscriptPath = path.resolve(transcriptPath);
+        const relativeTranscriptPath = path.relative(resolvedProjectDir, resolvedTranscriptPath);
+        if (relativeTranscriptPath.startsWith('..') || path.isAbsolute(relativeTranscriptPath)) {
+            return res.status(400).json({ error: 'Invalid transcript path' });
+        }
+
+        const stat = await fsPromises.stat(resolvedTranscriptPath).catch(() => null);
+        if (!stat || !stat.isFile()) {
+            return res.json({ file: path.basename(resolvedTranscriptPath), offset: 0, entries: [] });
+        }
+
+        const startOffset = offset > stat.size ? 0 : offset;
+        const handle = await fsPromises.open(resolvedTranscriptPath, 'r');
+        let chunk;
+        try {
+            const length = stat.size - startOffset;
+            const buffer = Buffer.alloc(length);
+            await handle.read(buffer, 0, length, startOffset);
+            chunk = buffer.toString('utf8');
+        } finally {
+            await handle.close();
+        }
+
+        const entries = [];
+        for (const line of chunk.split('\n')) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+                const parsed = JSON.parse(trimmed);
+                entries.push(...renderTranscriptEntry(parsed));
+            } catch {
+                // Ignore incomplete or malformed lines while tailing.
+            }
+        }
+
+        res.json({
+            file: path.basename(resolvedTranscriptPath),
+            offset: stat.size,
+            reset: startOffset === 0 && offset > 0,
+            entries,
+        });
+    } catch (error) {
+        if (error?.code === 'ENOENT') {
+            return res.json({ file: null, offset: 0, entries: [] });
+        }
+        console.error('[g2-watch] transcript error:', error);
+        res.status(500).json({ error: error.message || 'Failed to read transcript' });
+    }
+});
+
+app.post('/api/g2-tmux/start', authenticateToken, async (req, res) => {
+    try {
+        const projectPath = String(req.body?.projectPath || '');
+        const provider = VALID_PROVIDERS.includes(req.body?.provider) ? req.body.provider : 'claude';
+        const forceNew = Boolean(req.body?.forceNew);
+        if (!projectPath) {
+            return res.status(400).json({ error: 'projectPath is required' });
+        }
+
+        const resolvedProjectPath = path.resolve(projectPath);
+        const stat = await fsPromises.stat(resolvedProjectPath).catch(() => null);
+        if (!stat?.isDirectory()) {
+            return res.status(400).json({ error: 'projectPath must be an existing directory' });
+        }
+
+        const session = await ensureG2TmuxSession({ projectPath: resolvedProjectPath, provider, forceNew });
+        res.json({ ok: true, ...session });
+    } catch (error) {
+        console.error('[g2-tmux] start error:', error);
+        res.status(500).json({ error: error.message || 'Failed to start tmux session' });
+    }
+});
+
+// Enumerate every live claude across all g2-* tmux sessions/panes so the glasses
+// can pick a specific (project, session) to attach to — pane cwd is the source
+// of truth for the claude project (the tmux name is just the creation path).
+app.get('/api/g2-tmux/list', authenticateToken, async (req, res) => {
+    try {
+        const panes = await g2ListPanes();
+        const runningSet = await g2ClaudePidSet(panes.map(p => p.panePid));
+        const sessCache = new Map(); // projectName -> latest session | null (memoized per call)
+        const out = [];
+        for (const p of panes) {
+            const provider = (p.sessionName.match(/^g2-([^-]+)-/) || [])[1] || 'claude';
+            const projectName = path.basename(claudeProjectDirFor(p.cwd));
+            const projectDisplayName = p.cwd.split('/').filter(Boolean).slice(-2).join('/');
+            let latest = sessCache.get(projectName);
+            if (latest === undefined) {
+                try {
+                    const r = await getSessions(projectName, 1, 0);
+                    latest = (r.sessions && r.sessions[0]) || null;
+                } catch { latest = null; }
+                sessCache.set(projectName, latest);
+            }
+            out.push({
+                tmuxSession: p.sessionName,
+                target: p.paneId,
+                windowIndex: p.windowIndex,
+                paneIndex: p.paneIndex,
+                cwd: p.cwd,
+                projectName,
+                projectDisplayName,
+                provider,
+                sessionId: latest?.id || null,
+                summary: latest?.summary || '',
+                mtime: latest?.lastActivity || null,
+                claudeRunning: runningSet.has(p.panePid),
+                attached: p.attached,
+            });
+        }
+        res.json({ ok: true, panes: out });
+    } catch (error) {
+        console.error('[g2-tmux] list error:', error);
+        res.status(500).json({ error: error.message || 'Failed to list tmux panes' });
+    }
+});
+
+app.post('/api/g2-tmux/input', authenticateToken, async (req, res) => {
+    try {
+        const target = req.body?.target ? String(req.body.target) : '';
+        const projectPath = String(req.body?.projectPath || '');
+        const provider = VALID_PROVIDERS.includes(req.body?.provider) ? req.body.provider : 'claude';
+        const inputType = String(req.body?.inputType || 'text');
+        const value = String(req.body?.value || '');
+
+        // Resolve a destination pane. Prefer an explicit, validated target;
+        // fall back to projectPath but NEVER auto-create (creation is explicit).
+        let dest;
+        if (target) {
+            const pane = await resolveG2Pane(target);
+            if (!pane) return res.status(400).json({ error: 'Invalid or unknown target' });
+            dest = pane.paneId;
+        } else {
+            if (!projectPath) return res.status(400).json({ error: 'target or projectPath is required' });
+            const sessionName = g2TmuxSessionName(projectPath, provider);
+            if (!await tmuxHasSession(sessionName)) return res.status(400).json({ error: 'No such g2 session' });
+            dest = sessionName;
+        }
+
+        if (inputType === 'text') {
+            if (value) {
+                await runProcess('tmux', ['send-keys', '-l', '-t', dest, value]);
+            }
+            await runProcess('tmux', ['send-keys', '-t', dest, 'Enter']);
+        } else {
+            const allowedKeys = new Set([
+                'Enter', 'Escape', 'C-c', 'C-g', 'C-j', 'C-m',
+                'Up', 'Down', 'Left', 'Right', 'BSpace', 'Tab',
+            ]);
+            if (!allowedKeys.has(value)) {
+                return res.status(400).json({ error: 'Unsupported key' });
+            }
+            await runProcess('tmux', ['send-keys', '-t', dest, value]);
+        }
+
+        res.json({ ok: true, target: dest });
+    } catch (error) {
+        console.error('[g2-tmux] input error:', error);
+        res.status(500).json({ error: error.message || 'Failed to send tmux input' });
+    }
+});
+
+app.get('/api/g2-tmux/screen', authenticateToken, async (req, res) => {
+    try {
+        const target = req.query.target ? String(req.query.target) : '';
+        const projectPath = String(req.query.projectPath || '');
+        const provider = VALID_PROVIDERS.includes(req.query.provider) ? req.query.provider : 'claude';
+
+        let dest;
+        if (target) {
+            const pane = await resolveG2Pane(target);
+            if (!pane) return res.json({ ok: true, running: false, target, screen: '' });
+            dest = pane.paneId;
+        } else {
+            if (!projectPath) return res.status(400).json({ error: 'target or projectPath is required' });
+            const sessionName = g2TmuxSessionName(projectPath, provider);
+            if (!await tmuxHasSession(sessionName)) {
+                return res.json({ ok: true, running: false, sessionName, screen: '' });
+            }
+            dest = sessionName;
+        }
+
+        const { stdout } = await runProcess('tmux', [
+            'capture-pane',
+            '-t', dest,
+            '-p',
+            '-S', '-120',
+        ]);
+        res.json({ ok: true, running: true, target: dest, screen: stdout });
+    } catch (error) {
+        console.error('[g2-tmux] screen error:', error);
+        res.status(500).json({ error: error.message || 'Failed to capture tmux screen' });
+    }
+});
+
+// Explicitly end one live claude (the user's "✕ end this claude"). Kills the
+// pane; tmux destroys the session when its last pane dies.
+app.post('/api/g2-tmux/stop', authenticateToken, async (req, res) => {
+    try {
+        const target = req.body?.target ? String(req.body.target) : '';
+        const pane = await resolveG2Pane(target);
+        if (!pane) return res.status(400).json({ error: 'Invalid or unknown target' });
+        await runProcess('tmux', ['kill-pane', '-t', pane.paneId]).catch(() => {});
+        const sessionKilled = !await tmuxHasSession(pane.sessionName);
+        res.json({ ok: true, sessionKilled, tmuxSession: pane.sessionName });
+    } catch (error) {
+        console.error('[g2-tmux] stop error:', error);
+        res.status(500).json({ error: error.message || 'Failed to stop tmux pane' });
     }
 });
 

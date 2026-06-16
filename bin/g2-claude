@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# g2-claude — create (if absent) and attach a tmux session that the Even G2
+# glasses plugin discovers in `/api/g2-tmux/list`.
+#
+# Usage:
+#   g2-claude [project-dir]    # defaults to the current directory
+#
+# The session name MUST match the server's g2TmuxSessionName() exactly:
+#   g2-claude-<hex(path.resolve(dir)) last 12 chars>
+# so the glasses and a mosh `tmux attach` share the same live `claude`
+# (no branching). We compute the name with `node -e` to mirror Node's
+# path.resolve + Buffer hex byte-for-byte (NOT realpath/pwd -P, which would
+# resolve symlinks and diverge from the server).
+set -euo pipefail
+
+arg="${1:-$PWD}"
+
+info=$(node -e '
+const path = require("node:path");
+const r = path.resolve(process.argv[1]);
+process.stdout.write("g2-claude-" + Buffer.from(r).toString("hex").slice(-12) + "\t" + r);
+' "$arg")
+name="${info%%$'\t'*}"
+resolved="${info#*$'\t'}"
+
+if ! tmux has-session -t "$name" 2>/dev/null; then
+  tmux new-session -d -s "$name" -c "$resolved" claude
+  echo "created $name in $resolved" >&2
+fi
+exec tmux attach -t "$name"
